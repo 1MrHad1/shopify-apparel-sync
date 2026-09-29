@@ -120,7 +120,7 @@ describe('catalogue sync + reconciliation (fake Shopify, mock SOAP warehouse, Po
 
     const low = (await app.inject({ method: 'GET', url: '/api/stock/low?threshold=3', headers: auth })).json();
     expect(low.items).toEqual([expect.objectContaining({ sku: 'TL-HOOD-SND-M', available: 1, product: 'Heavyweight Hoodie', size: 'M', colour: 'Sand' })]);
-    expect((await app.inject({ method: 'GET', url: '/health' })).json()).toMatchObject({ ok: true, db: 'pglite' });
+    expect((await app.inject({ method: 'GET', url: '/health' })).json()).toMatchObject({ ok: true, db: db.driver });
     await app.close();
   });
 });
