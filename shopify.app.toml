@@ -1,0 +1,16 @@
+# Example app configuration for Shopify CLI / Dev Dashboard.
+# Replace client_id and the URLs with your own before `shopify app deploy`.
+client_id = "REPLACE_WITH_CLIENT_ID"
+name = "Threadline Sync"
+application_url = "https://your-service.example.com"
+embedded = false
+
+[access_scopes]
+scopes = "read_products,write_products,read_inventory,write_inventory,read_locations,read_orders"
+
+[webhooks]
+api_version = "2026-07"
+
+  [[webhooks.subscriptions]]
+  topics = ["orders/create", "orders/updated", "inventory_levels/update", "products/create", "products/update", "products/delete"]
+  uri = "https://your-service.example.com/webhooks/shopify"
