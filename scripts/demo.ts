@@ -9,6 +9,8 @@ import { memoryDb } from '../src/db/index.js';
 import { adminClient } from '../src/shopify/admin.js';
 import { signBody } from '../src/shopify/webhooks.js';
 import { buildServer } from '../src/server.js';
+import { memoryQueue } from '../src/queue/memory.js';
+import { startWorker } from '../src/sync/process-delivery.js';
 import { buildMockWarehouse, sampleStock } from '../src/mock/warehouse-server.js';
 import { soapWarehouse } from '../src/warehouse/client.js';
 import { fakeShopify, LOCATION } from '../test/fake-shopify.js';
@@ -21,11 +23,19 @@ const shop = fakeShopify({ initialStock: (_sku, i) => (i * 3) % 18 });
 const admin = adminClient({ shop: 'threadline-dev', apiVersion: '2026-07', tokens: { getToken: async () => 'demo', invalidate() {} }, fetch: shop.fetch });
 const warehouseApp = buildMockWarehouse(await sampleStock(), 'wh-key');
 const whUrl = await warehouseApp.listen({ port: 0, host: '127.0.0.1' });
+// In-process queue: the demo should run with nothing installed, same as the test suite.
+const queue = memoryQueue({ attempts: 3, backoffMs: 20 });
 const app = buildServer({
   config: { API_KEY, SHOPIFY_CLIENT_SECRET: SECRET, SHOPIFY_LOCATION_ID: LOCATION, LOW_STOCK_THRESHOLD: 3, RECONCILE_MAX_DELTA: 15 },
   db,
   admin,
   warehouse: soapWarehouse({ baseUrl: whUrl, apiKey: 'wh-key' }),
+  queue,
+});
+await startWorker(queue, db, {
+  concurrency: 4,
+  attempts: 3,
+  log: { info: () => {}, warn: () => {}, error: (o) => console.error(o) },
 });
 const base = await app.listen({ port: 0, host: '127.0.0.1' });
 
