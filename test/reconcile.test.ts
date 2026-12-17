@@ -6,6 +6,7 @@ import { planAdjustments, reconcile } from '../src/sync/reconcile.js';
 import { buildMockWarehouse, type StockTable } from '../src/mock/warehouse-server.js';
 import { soapWarehouse } from '../src/warehouse/client.js';
 import { buildServer } from '../src/server.js';
+import { memoryQueue } from '../src/queue/memory.js';
 import { fakeShopify, LOCATION } from './fake-shopify.js';
 
 describe('planAdjustments', () => {
@@ -109,6 +110,7 @@ describe('catalogue sync + reconciliation (fake Shopify, mock SOAP warehouse, Po
       db,
       admin,
       warehouse: warehouse(),
+      queue: memoryQueue(),
     });
     const auth = { authorization: `Bearer ${'k'.repeat(32)}` };
     expect((await app.inject({ method: 'GET', url: '/api/stock/low' })).statusCode).toBe(401);

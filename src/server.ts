@@ -1,7 +1,10 @@
 /**
  * HTTP surface:
- *   POST /webhooks/shopify     Shopify deliveries (HMAC-verified, deduplicated)
+ *   POST /webhooks/shopify     Shopify deliveries (HMAC-verified, deduplicated, queued)
  *   GET  /health               liveness + database check
+ *   GET  /metrics              Prometheus exposition (Bearer API_KEY)
+ *   GET  /api/dead-letters     deliveries that exhausted every retry
+ *   POST /api/dead-letters/:id/replay  put one back on the queue
  *   GET  /api/stock/low        low-stock report (Bearer API_KEY)
  *   GET  /api/orders           recent orders with lines
  *   POST /api/sync/catalogue   full pull from Shopify
@@ -14,6 +17,8 @@ import type { Db } from './db/index.js';
 import type { AdminClient } from './shopify/admin.js';
 import { deliveryHeaders, verifyHmac } from './shopify/webhooks.js';
 import { HANDLERS } from './sync/webhook-handlers.js';
+import type { Queue } from './queue/index.js';
+import { deliveries, eventTimestamp, httpAccepted, queueDepth, registry } from './metrics.js';
 import { pullCatalogue, pullInventory } from './sync/catalogue.js';
 import { reconcile } from './sync/reconcile.js';
 import type { WarehouseClient } from './warehouse/client.js';
@@ -24,6 +29,7 @@ export interface Deps {
   db: Db;
   admin?: AdminClient;
   warehouse: WarehouseClient;
+  queue: Queue;
   logger?: boolean | object;
 }
 
@@ -33,7 +39,7 @@ declare module 'fastify' {
   }
 }
 
-export function buildServer({ config, db, admin, warehouse, logger = false }: Deps): FastifyInstance {
+export function buildServer({ config, db, admin, warehouse, queue, logger = false }: Deps): FastifyInstance {
   const app = Fastify({ logger, bodyLimit: 5 * 1024 * 1024, trustProxy: true });
   const jobs = new Set<string>();
 
@@ -48,27 +54,50 @@ export function buildServer({ config, db, admin, warehouse, logger = false }: De
       }
     });
 
+    /**
+     * Verify, deduplicate, enqueue, acknowledge. Nothing slow happens on this path.
+     *
+     * Previously the handler ran inline and a 500 asked Shopify to redeliver. That made
+     * Shopify's retry policy our retry policy: 19 attempts over 48 hours and then the event
+     * is gone, with no record and no way to replay it. Worse, Shopify gives a delivery about
+     * five seconds, so a slow warehouse turned into timeouts and a redelivery storm on a
+     * dependency that was already struggling.
+     *
+     * Acknowledging first moves the delivery guarantee to us. That is the trade: Shopify will
+     * never redeliver, so our retries and our dead-letter table are now the only safety net.
+     */
     hooks.post('/webhooks/shopify', async (req, reply) => {
-      const { hmac, topic, webhookId } = deliveryHeaders(req.headers);
-      if (!config.SHOPIFY_CLIENT_SECRET || !req.rawBody || !verifyHmac(req.rawBody, hmac, config.SHOPIFY_CLIENT_SECRET)) {
-        return reply.code(401).send({ error: 'invalid signature' });
-      }
-      if (!topic || !webhookId || req.body === undefined) return reply.code(400).send({ error: 'malformed delivery' });
-
-      const handler = HANDLERS[topic];
-      if (!handler) return reply.code(200).send({ ignored: topic }); // subscribed elsewhere; acknowledge so Shopify stops retrying
-
-      const r = repo(db);
-      if (!(await r.claimDelivery(webhookId, topic))) return reply.code(200).send({ duplicate: true });
+      const ack = httpAccepted.startTimer();
       try {
-        await db.tx((q) => handler(q, req.body));
-        await r.finishDelivery(webhookId);
-        return reply.code(200).send({ ok: true });
-      } catch (err) {
-        req.log.error({ err, topic, webhookId }, 'webhook handler failed');
-        await r.finishDelivery(webhookId, (err as Error).message.slice(0, 500));
-        // Non-2xx makes Shopify retry the delivery with backoff
-        return reply.code(500).send({ error: 'processing failed' });
+        const { hmac, topic, webhookId } = deliveryHeaders(req.headers);
+        if (!config.SHOPIFY_CLIENT_SECRET || !req.rawBody || !verifyHmac(req.rawBody, hmac, config.SHOPIFY_CLIENT_SECRET)) {
+          deliveries.labels(topic ?? 'unknown', 'unsigned').inc();
+          return reply.code(401).send({ error: 'invalid signature' });
+        }
+        if (!topic || !webhookId || req.body === undefined) {
+          deliveries.labels(topic ?? 'unknown', 'malformed').inc();
+          return reply.code(400).send({ error: 'malformed delivery' });
+        }
+        if (!HANDLERS[topic]) {
+          deliveries.labels(topic, 'ignored').inc();
+          return reply.code(200).send({ ignored: topic }); // acknowledge so Shopify stops retrying
+        }
+
+        // Postgres is the deduplication authority, not the queue: it is the only component
+        // that knows whether the work actually landed.
+        if (!(await repo(db).claimDelivery(webhookId, topic))) {
+          deliveries.labels(topic, 'duplicate').inc();
+          return reply.code(200).send({ duplicate: true });
+        }
+
+        const eventAt = eventTimestamp(req.headers, req.body);
+        // If this throws the claim stays open (processed_at is still null), so a Shopify
+        // redelivery can claim it again. That is why the 500 below is the right answer.
+        await queue.add({ webhookId, topic, body: req.body, eventAt: eventAt?.toISOString() });
+        deliveries.labels(topic, 'accepted').inc();
+        return reply.code(202).send({ queued: true });
+      } finally {
+        ack();
       }
     });
   });
@@ -100,6 +129,46 @@ export function buildServer({ config, db, admin, warehouse, logger = false }: De
         jobs.delete(name);
       }
     };
+
+    /**
+     * Prometheus exposition. Behind the same Bearer key as the rest of the API: queue depth
+     * and error counts describe the business, and /metrics is the endpoint people forget to
+     * firewall. Prometheus sends the token via `authorization` in its scrape config.
+     */
+    api.get('/metrics', async (_req, reply) => {
+      // Refreshed at scrape time rather than on a timer, so the number is never stale.
+      try {
+        const c = await queue.counts();
+        queueDepth.labels('waiting').set(c.waiting);
+        queueDepth.labels('active').set(c.active);
+        queueDepth.labels('delayed').set(c.delayed);
+        queueDepth.labels('failed').set(c.failed);
+      } catch {
+        // A queue that cannot be reached should not take the whole scrape down; the rest of
+        // the metrics are still worth having, and `up` already covers total unavailability.
+      }
+      return reply.type(registry.contentType).send(await registry.metrics());
+    });
+
+    api.get('/api/dead-letters', async (req) => {
+      const { limit, all } = req.query as { limit?: string; all?: string };
+      const n = Math.max(1, Math.min(500, Number.parseInt(limit ?? '50', 10) || 50));
+      return { items: await repo(db).deadLetters(n, all === 'true') };
+    });
+
+    /** Puts one dead letter back on the queue. Idempotent: a second call finds nothing to claim. */
+    api.post('/api/dead-letters/:id/replay', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      if (!/^\d+$/.test(id)) return reply.code(400).send({ error: 'id must be numeric' });
+      const r = repo(db);
+      const row = await r.claimDeadLetter(id);
+      if (!row) return reply.code(404).send({ error: 'not found or already replayed' });
+      // The dedupe row is terminal after a dead letter, so clear it or the replay is dropped.
+      await r.reopenDelivery(row.webhook_id);
+      await queue.add({ webhookId: row.webhook_id, topic: row.topic, body: row.payload, eventAt: row.event_at ?? undefined });
+      req.log.info({ deadLetterId: id, webhookId: row.webhook_id, topic: row.topic }, 'dead letter replayed');
+      return { replayed: true, webhookId: row.webhook_id, topic: row.topic };
+    });
 
     api.get('/api/stock/low', async (req) => {
       const { threshold } = req.query as { threshold?: string };

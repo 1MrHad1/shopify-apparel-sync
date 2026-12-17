@@ -93,4 +93,24 @@ CREATE TABLE sync_runs (
 );
 `,
   },
+  {
+    version: 2,
+    sql: `
+-- A delivery that exhausted every retry. Kept in Postgres rather than only in Redis so the
+-- record survives a flush or a queue swap, and so "what did we drop last week" is a SQL query.
+CREATE TABLE webhook_dead_letters (
+  id            bigserial PRIMARY KEY,
+  webhook_id    text NOT NULL,
+  topic         text NOT NULL,
+  payload       jsonb NOT NULL,
+  event_at      timestamptz,
+  error         text NOT NULL,
+  attempts      integer NOT NULL,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  replayed_at   timestamptz
+);
+CREATE INDEX webhook_dead_letters_pending_idx ON webhook_dead_letters (created_at DESC) WHERE replayed_at IS NULL;
+CREATE INDEX webhook_dead_letters_webhook_idx ON webhook_dead_letters (webhook_id);
+`,
+  },
 ];

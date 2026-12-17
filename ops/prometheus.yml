@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: shopify-apparel-sync
+    metrics_path: /metrics
+    # /metrics sits behind the service's Bearer key, same as the rest of the API. Queue depth
+    # and error counts describe the business, so it is not an endpoint to leave open.
+    authorization:
+      type: Bearer
+      credentials: dev-local-api-key-change-me-0123456789
+    static_configs:
+      - targets: ["api:3000"]
+
+  - job_name: shopify-apparel-sync-worker
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: dev-local-api-key-change-me-0123456789
+    # Compose resolves the service name to every replica's address, so adding a worker needs
+    # no change here. A static target would have silently scraped only one of them.
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9100

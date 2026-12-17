@@ -93,6 +93,46 @@ export function repo(q: Queryable) {
       await q.query(`UPDATE webhook_deliveries SET processed_at = CASE WHEN $2::text IS NULL THEN now() END, error = $2 WHERE webhook_id = $1`, [webhookId, error ?? null]);
     },
 
+    /**
+     * A delivery nobody could apply. Written after the queue has exhausted every attempt.
+     * Since this service now acknowledges Shopify immediately, Shopify will not redeliver,
+     * so this table is the only remaining record that the event existed.
+     */
+    async deadLetter(d: { webhookId: string; topic: string; payload: unknown; eventAt: string | null; error: string; attempts: number }) {
+      await q.query(
+        `INSERT INTO webhook_dead_letters (webhook_id, topic, payload, event_at, error, attempts)
+         VALUES ($1, $2, $3::jsonb, $4, $5, $6)`,
+        [d.webhookId, d.topic, JSON.stringify(d.payload ?? null), d.eventAt, d.error.slice(0, 2000), d.attempts],
+      );
+    },
+
+    async deadLetters(limit = 50, includeReplayed = false) {
+      return q.query<{ id: string; webhook_id: string; topic: string; payload: unknown; event_at: string | null; error: string; attempts: number; created_at: string; replayed_at: string | null }>(
+        `SELECT id, webhook_id, topic, payload, event_at, error, attempts, created_at, replayed_at
+           FROM webhook_dead_letters
+          WHERE ($2::boolean OR replayed_at IS NULL)
+          ORDER BY created_at DESC
+          LIMIT $1`,
+        [limit, includeReplayed],
+      );
+    },
+
+    /** Claims one dead letter for replay. Returns undefined if it is gone or already replayed. */
+    async claimDeadLetter(id: string) {
+      const rows = await q.query<{ webhook_id: string; topic: string; payload: unknown; event_at: string | null }>(
+        `UPDATE webhook_dead_letters SET replayed_at = now()
+          WHERE id = $1 AND replayed_at IS NULL
+      RETURNING webhook_id, topic, payload, event_at`,
+        [id],
+      );
+      return rows[0];
+    },
+
+    /** Lets a replayed delivery be processed again by clearing the dedupe row's terminal state. */
+    async reopenDelivery(webhookId: string) {
+      await q.query(`UPDATE webhook_deliveries SET processed_at = NULL, error = NULL WHERE webhook_id = $1`, [webhookId]);
+    },
+
     async ledger(e: { sku: string; locationId: string; before: number | null; after: number; source: 'warehouse' | 'webhook' | 'manual'; status: 'applied' | 'held' | 'failed' | 'observed'; reference?: string }) {
       await q.query(
         `INSERT INTO inventory_ledger (sku, location_id, before_qty, after_qty, source, status, reference) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
