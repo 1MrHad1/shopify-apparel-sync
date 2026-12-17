@@ -10,7 +10,7 @@ import { createQueue } from './queue/index.js';
 import { startWorker } from './sync/process-delivery.js';
 
 const config = loadConfig();
-const db = await connect(config.DATABASE_URL);
+const db = await connect(config.DATABASE_URL, { poolMax: config.DATABASE_POOL_MAX });
 
 const admin = config.SHOPIFY_SHOP
   ? adminClient({

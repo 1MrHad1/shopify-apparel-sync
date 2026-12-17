@@ -26,6 +26,9 @@ const schema = z
     /** Bearer key protecting this service's own /api routes */
     API_KEY: z.string().min(24, 'API_KEY must be at least 24 characters'),
 
+    /** PostgreSQL pool size for this process. See ConnectOptions.poolMax for why it matters. */
+    DATABASE_POOL_MAX: z.coerce.number().int().positive().max(200).default(10),
+
     /**
      * Redis URL for the durable webhook queue. Leave empty and the service falls back to an
      * in-process queue with the same retry semantics but no persistence: fine for `npm run
@@ -36,6 +39,8 @@ const schema = z
     QUEUE_ATTEMPTS: z.coerce.number().int().positive().max(20).default(5),
     QUEUE_BACKOFF_MS: z.coerce.number().int().positive().default(1_000),
     WORKER_CONCURRENCY: z.coerce.number().int().positive().max(200).default(8),
+    /** Port the standalone worker serves /metrics on. Not published outside the network. */
+    METRICS_PORT: z.coerce.number().int().positive().default(9100),
     /**
      * Run the worker inside the API process. Set false when workers run as their own
      * containers, so the API can be scaled for request volume and the worker for throughput.

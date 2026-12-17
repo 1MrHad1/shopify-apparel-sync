@@ -19,8 +19,18 @@ export interface Db extends Queryable {
   readonly driver: 'pg' | 'pglite';
 }
 
-export async function connect(url?: string, pglitePath = './.pglite'): Promise<Db> {
-  const db = url ? pgDb(url) : await pgliteDb(pglitePath);
+export interface ConnectOptions {
+  pglitePath?: string;
+  /**
+   * Connections in the pool. The API needs more than it looks: the webhook ack path writes a
+   * row to claim each delivery, so at a few thousand deliveries a second a pool of 10 becomes
+   * the queue in front of the queue.
+   */
+  poolMax?: number;
+}
+
+export async function connect(url?: string, options: ConnectOptions = {}): Promise<Db> {
+  const db = url ? pgDb(url, undefined, options.poolMax) : await pgliteDb(options.pglitePath ?? './.pglite');
   await migrate(db);
   return db;
 }
@@ -53,10 +63,10 @@ export async function memoryDb(): Promise<Db> {
   };
 }
 
-function pgDb(url: string, schema?: string): Db {
+function pgDb(url: string, schema?: string, poolMax = 10): Db {
   // TLS is controlled by the URL (?sslmode=require / verify-full), so certificates are
   // verified unless the operator explicitly opts out.
-  const pool = new pg.Pool({ connectionString: url, max: 10, ...(schema ? { options: `-c search_path=${schema}` } : {}) });
+  const pool = new pg.Pool({ connectionString: url, max: poolMax, ...(schema ? { options: `-c search_path=${schema}` } : {}) });
   return {
     driver: 'pg',
     async query(sql, params) {
@@ -95,14 +105,32 @@ async function pgliteDb(path: string | undefined): Promise<Db> {
 }
 
 /** Forward-only migrations, tracked in schema_migrations and applied in a transaction each. */
+/**
+ * Arbitrary but fixed: every process of this service must pick the same number or the lock
+ * does not serialise anything.
+ */
+const MIGRATION_LOCK = 8_472_013;
+
+/**
+ * Forward-only migrations, tracked in schema_migrations.
+ *
+ * The whole thing runs inside one transaction holding an advisory lock, because the API and
+ * the workers boot at the same time and all point at the same database. Without the lock they
+ * each read an empty schema_migrations, each decide migration 1 is pending, and race to
+ * CREATE TABLE products; two of them die on a duplicate key in pg_type. pg_advisory_xact_lock
+ * makes the others wait and then find the work already done. It is released on commit, so a
+ * process that crashes mid-migration cannot leave the lock held.
+ */
 async function migrate(db: Db) {
-  await db.query(`CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
-  const applied = new Set((await db.query<{ version: number }>('SELECT version FROM schema_migrations')).map((r) => r.version));
-  for (const m of migrations) {
-    if (applied.has(m.version)) continue;
-    await db.tx(async (q) => {
+  await db.tx(async (q) => {
+    // PGlite is a single process with a single connection, so there is nothing to serialise.
+    if (db.driver === 'pg') await q.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK]);
+    await q.query(`CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
+    const applied = new Set((await q.query<{ version: number }>('SELECT version FROM schema_migrations')).map((r) => r.version));
+    for (const m of migrations) {
+      if (applied.has(m.version)) continue;
       for (const statement of m.sql.split(/;\s*$/m).map((s) => s.trim()).filter(Boolean)) await q.query(statement);
       await q.query('INSERT INTO schema_migrations (version) VALUES ($1)', [m.version]);
-    });
-  }
+    }
+  });
 }

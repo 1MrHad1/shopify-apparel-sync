@@ -4,3 +4,4 @@ dist
 .pglite
 .DS_Store
 coverage
+load/last-run.json
